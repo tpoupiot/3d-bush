@@ -1,0 +1,1077 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Cozy Iso RPG — 3D Demo</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: #1a1a2e; font-family: system-ui, sans-serif; color: #fff; }
+  #app { position: fixed; inset: 0; }
+  #hud {
+    position: fixed; top: 12px; left: 12px;
+    background: rgba(0,0,0,0.5); padding: 10px 14px; border-radius: 6px;
+    font-size: 13px; line-height: 1.6; pointer-events: none;
+    backdrop-filter: blur(4px);
+  }
+  #hud b { color: #ffd86b; }
+  #hud small { opacity: 0.7; font-size: 11px; }
+  #loading {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #1a1a2e; font-size: 14px; z-index: 10;
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="loading">Chargement…</div>
+<div id="hud" style="display:none">
+  <b>ZQSD / ↑↓←→</b> · déplacement<br>
+  <b>Shift</b> · courir<br>
+  <b>A / E</b> · rotation caméra<br>
+  <small>(F1 : afficher les hitboxes)</small>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+/* =========================================================================
+   COZY ISO RPG — Three.js
+   -------------------------------------------------------------------------
+   Architecture
+   - Caméra ORTHO inclinée (look iso, pas de perspective)
+   - Monde décrit par une grille MAP (logique cartésienne)
+   - Chaque tuile peut spawner un "prop" (modèle 3D)
+   - Collisions = AABB invisibles autour des props bloquants
+   - Loader unifié pour les .glb avec cache
+   ========================================================================= */
+
+const TILE_SIZE = 2;     // unités world par tuile
+const MAP_W = 60;
+const MAP_H = 60;
+
+// 0 = herbe, 1 = sable/plage, 2 = fleur (déco), 3 = arbre (solide),
+// 4 = maison 2x2 (solide), 5 = eau (solide), 6 = haute herbe (déco), 7 = pierre (solide)
+const SOLID_TILES = new Set([3, 4, 5, 7]);
+
+/* =========================================================================
+   GÉNÉRATION PROCÉDURALE
+   -------------------------------------------------------------------------
+   Architecture
+   - Simplex 2D autonome (implémentation classique de Stefan Gustavson)
+   - Seed déterministe → même URL ?seed=N → même monde
+   - Deux passes de bruit : élévation (gros) + humidité (fin)
+   - Élévation détermine le biome (eau / plage / herbe / forêt)
+   - Humidité contrôle densité de déco (fleurs, hautes herbes, arbres)
+   - Petite variation de hauteur Y sur les tuiles d'herbe pour le relief
+   ========================================================================= */
+
+// --- PRNG seedable (mulberry32) ---
+function mulberry32(seed) {
+  return function() {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// --- Simplex 2D (Stefan Gustavson, adapté) ---
+class SimplexNoise {
+  constructor(rng) {
+    this.perm = new Uint8Array(512);
+    const p = new Uint8Array(256);
+    for (let i = 0; i < 256; i++) p[i] = i;
+    // Shuffle Fisher-Yates avec le RNG seedable
+    for (let i = 255; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [p[i], p[j]] = [p[j], p[i]];
+    }
+    for (let i = 0; i < 512; i++) this.perm[i] = p[i & 255];
+
+    // Gradients 2D
+    this.grad = [
+      [1,1],[-1,1],[1,-1],[-1,-1],
+      [1,0],[-1,0],[1,0],[-1,0],
+      [0,1],[0,-1],[0,1],[0,-1],
+    ];
+  }
+
+  noise2D(xin, yin) {
+    const F2 = 0.5 * (Math.sqrt(3) - 1);
+    const G2 = (3 - Math.sqrt(3)) / 6;
+    const s = (xin + yin) * F2;
+    const i = Math.floor(xin + s);
+    const j = Math.floor(yin + s);
+    const t = (i + j) * G2;
+    const X0 = i - t, Y0 = j - t;
+    const x0 = xin - X0, y0 = yin - Y0;
+    let i1, j1;
+    if (x0 > y0) { i1 = 1; j1 = 0; } else { i1 = 0; j1 = 1; }
+    const x1 = x0 - i1 + G2, y1 = y0 - j1 + G2;
+    const x2 = x0 - 1 + 2 * G2, y2 = y0 - 1 + 2 * G2;
+    const ii = i & 255, jj = j & 255;
+    const gi0 = this.perm[ii + this.perm[jj]] % 12;
+    const gi1 = this.perm[ii + i1 + this.perm[jj + j1]] % 12;
+    const gi2 = this.perm[ii + 1 + this.perm[jj + 1]] % 12;
+    let n0 = 0, n1 = 0, n2 = 0;
+    let t0 = 0.5 - x0*x0 - y0*y0;
+    if (t0 >= 0) { t0 *= t0; const g = this.grad[gi0]; n0 = t0 * t0 * (g[0]*x0 + g[1]*y0); }
+    let t1 = 0.5 - x1*x1 - y1*y1;
+    if (t1 >= 0) { t1 *= t1; const g = this.grad[gi1]; n1 = t1 * t1 * (g[0]*x1 + g[1]*y1); }
+    let t2 = 0.5 - x2*x2 - y2*y2;
+    if (t2 >= 0) { t2 *= t2; const g = this.grad[gi2]; n2 = t2 * t2 * (g[0]*x2 + g[1]*y2); }
+    return 70 * (n0 + n1 + n2); // ~[-1, 1]
+  }
+
+  // Bruit fractal (octaves) — pour des terrains plus organiques
+  fbm2D(x, y, octaves = 4, persistence = 0.5, lacunarity = 2.0) {
+    let amp = 1, freq = 1, sum = 0, norm = 0;
+    for (let o = 0; o < octaves; o++) {
+      sum += amp * this.noise2D(x * freq, y * freq);
+      norm += amp;
+      amp *= persistence;
+      freq *= lacunarity;
+    }
+    return sum / norm;
+  }
+}
+
+// Lire la seed depuis l'URL (?seed=...) sinon aléatoire
+function getSeed() {
+  const params = new URLSearchParams(location.search);
+  const s = params.get('seed');
+  if (s !== null) return parseInt(s, 10) || 0;
+  return Math.floor(Math.random() * 1e9);
+}
+const SEED = getSeed();
+console.log('🌱 World seed:', SEED, ' — change with ?seed=N in URL');
+
+// Deux RNG indépendants (l'un pour le bruit, l'autre pour les décisions de placement)
+const noiseRng    = mulberry32(SEED);
+const placementRng = mulberry32(SEED ^ 0x9E3779B9);
+
+const elevationNoise = new SimplexNoise(noiseRng);
+const moistureNoise  = new SimplexNoise(noiseRng);  // partage le state, donc pattern différent
+
+// Heightmap (pour le relief Y des tuiles d'herbe)
+const heightMap = [];
+
+/**
+ * Génère MAP[][] et heightMap[][].
+ * Tweaks :
+ *  - elevScale : plus petit = continents plus gros, plus grand = îlots
+ *  - waterLevel : seuil d'élévation sous lequel c'est de l'eau
+ *  - beachLevel : zone de transition sable
+ */
+function generateMap() {
+  const map = [];
+  const elevScale = 0.06;
+  const moistScale = 0.12;
+  const waterLevel = -0.25;
+  const beachLevel = -0.18;
+  const stoneLevel = 0.55;
+
+  for (let y = 0; y < MAP_H; y++) {
+    const row = [];
+    const hRow = [];
+    for (let x = 0; x < MAP_W; x++) {
+      // FBM = fractal noise (4 octaves) → plus organique
+      const e = elevationNoise.fbm2D(x * elevScale, y * elevScale, 4, 0.5, 2.0);
+      const m = moistureNoise.fbm2D((x + 1000) * moistScale, (y + 1000) * moistScale, 3, 0.5, 2.0);
+
+      let tile;
+      if (e < waterLevel)        tile = 5;        // eau
+      else if (e < beachLevel)   tile = 1;        // sable / plage
+      else if (e > stoneLevel)   tile = 7;        // pierre / falaise
+      else {
+        // Zone d'herbe : densité de végétation selon l'humidité
+        const r = placementRng();
+        if (m > 0.35 && r < 0.55)       tile = 3;  // forêt dense
+        else if (m > 0.15 && r < 0.18)  tile = 3;  // arbres clairsemés
+        else if (m > 0.0 && r < 0.08)   tile = 2;  // fleurs
+        else if (m < -0.1 && r < 0.12)  tile = 6;  // hautes herbes
+        else                             tile = 0; // herbe nue
+      }
+      row.push(tile);
+
+      // Hauteur Y pour le relief : seules les tuiles "marchables" ondulent
+      // (eau et pierre restent plates pour ne pas rompre la cohérence)
+      const baseHeight = (tile === 5) ? 0
+                       : (tile === 7) ? 0.35
+                       : Math.max(0, e * 0.4); // monticules très doux
+      hRow.push(baseHeight);
+    }
+    map.push(row);
+    heightMap.push(hRow);
+  }
+
+  // Placement des maisons : on cherche quelques zones plates et sèches,
+  // espacées d'au moins 6 tuiles, et on y pose une maison 2x2.
+  const houseCount = 3 + Math.floor(placementRng() * 3); // 3-5 maisons
+  const housePositions = [];
+  let attempts = 0;
+  while (housePositions.length < houseCount && attempts < 500) {
+    attempts++;
+    const hx = 2 + Math.floor(placementRng() * (MAP_W - 4));
+    const hy = 2 + Math.floor(placementRng() * (MAP_H - 4));
+
+    // Vérifier zone 2x2 sur de l'herbe ou des arbres (qu'on peut écraser)
+    let ok = true;
+    for (let dy = 0; dy < 2 && ok; dy++) {
+      for (let dx = 0; dx < 2 && ok; dx++) {
+        const t = map[hy + dy][hx + dx];
+        if (![0, 2, 3, 6].includes(t)) ok = false;
+      }
+    }
+    if (!ok) continue;
+
+    // Espacement minimum
+    const tooClose = housePositions.some(p =>
+      Math.abs(p.x - hx) < 6 && Math.abs(p.y - hy) < 6
+    );
+    if (tooClose) continue;
+
+    housePositions.push({ x: hx, y: hy });
+    // Poser la maison + un anneau de "cour" en herbe
+    for (let dy = 0; dy < 2; dy++) {
+      for (let dx = 0; dx < 2; dx++) {
+        map[hy + dy][hx + dx] = 4;
+      }
+    }
+    // Aplanir le terrain sous et autour de la maison
+    for (let dy = -1; dy < 3; dy++) {
+      for (let dx = -1; dx < 3; dx++) {
+        const nx = hx + dx, ny = hy + dy;
+        if (nx >= 0 && nx < MAP_W && ny >= 0 && ny < MAP_H) {
+          heightMap[ny][nx] = 0;
+        }
+      }
+    }
+    // Dégager une case devant (côté sud) pour l'entrée
+    if (hy + 2 < MAP_H) {
+      for (let dx = 0; dx < 2; dx++) {
+        if (map[hy + 2][hx + dx] === 3) map[hy + 2][hx + dx] = 0;
+      }
+    }
+  }
+
+  return map;
+}
+
+const MAP = generateMap();
+
+/* -------------------------------------------------------------------------
+   Scene setup
+   ------------------------------------------------------------------------- */
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xa8d8e8);
+scene.fog = new THREE.Fog(0xa8d8e8, 30, 80);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.getElementById('app').appendChild(renderer.domElement);
+
+/* -------------------------------------------------------------------------
+   Caméra orthographique iso
+   - On contrôle le "zoom" via la taille du frustum
+   - On peut faire pivoter autour du player (Q/E)
+   ------------------------------------------------------------------------- */
+const camera = (() => {
+  const aspect = window.innerWidth / window.innerHeight;
+  const frustumSize = 18;
+  const cam = new THREE.OrthographicCamera(
+    -frustumSize * aspect / 2, frustumSize * aspect / 2,
+    frustumSize / 2, -frustumSize / 2,
+    0.1, 200
+  );
+  return cam;
+})();
+
+const cameraRig = {
+  target: new THREE.Vector3(0, 0, 0),
+  distance: 30,
+  azimuth: Math.PI / 4,           // 45° autour de Y
+  elevation: Math.atan(1 / Math.sqrt(2)),  // ~35.264° = vrai angle iso
+  update() {
+    const x = this.target.x + this.distance * Math.cos(this.elevation) * Math.cos(this.azimuth);
+    const y = this.target.y + this.distance * Math.sin(this.elevation);
+    const z = this.target.z + this.distance * Math.cos(this.elevation) * Math.sin(this.azimuth);
+    camera.position.set(x, y, z);
+    camera.lookAt(this.target);
+  }
+};
+
+/* -------------------------------------------------------------------------
+   Lumières
+   ------------------------------------------------------------------------- */
+const ambient = new THREE.AmbientLight(0xffffff, 0.55);
+scene.add(ambient);
+
+const sun = new THREE.DirectionalLight(0xfff4d6, 1.1);
+sun.position.set(20, 30, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -30;
+sun.shadow.camera.right = 30;
+sun.shadow.camera.top = 30;
+sun.shadow.camera.bottom = -30;
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far = 80;
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+const hemi = new THREE.HemisphereLight(0x88ccff, 0x88aa66, 0.4);
+scene.add(hemi);
+
+/* =========================================================================
+   ASSETS — loader unifié pour les .glb
+   ========================================================================= */
+const gltfLoader = new GLTFLoader();
+const modelCache = new Map();
+
+/**
+ * Charge un .glb (ou retourne le clone du cache) et calcule sa bounding box.
+ * @param {string} url - chemin vers le .glb
+ * @returns {Promise<{ mesh: THREE.Object3D, size: THREE.Vector3 }>}
+ *
+ * Usage :
+ *   const tree = await loadModel('assets/tree.glb');
+ *   tree.mesh.position.set(x, 0, z);
+ *   scene.add(tree.mesh);
+ */
+async function loadModel(url) {
+  if (modelCache.has(url)) {
+    const cached = modelCache.get(url);
+    return { mesh: cached.mesh.clone(true), size: cached.size.clone() };
+  }
+  const gltf = await gltfLoader.loadAsync(url);
+  const mesh = gltf.scene;
+  mesh.traverse(obj => {
+    if (obj.isMesh) {
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+    }
+  });
+  const box = new THREE.Box3().setFromObject(mesh);
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  modelCache.set(url, { mesh, size });
+  return { mesh: mesh.clone(true), size: size.clone() };
+}
+
+/* =========================================================================
+   PLACEHOLDERS PROCEDURAUX — à remplacer par des loadModel('...glb')
+   -------------------------------------------------------------------------
+   Chaque "factory" retourne un Object3D + son footprint (taille au sol)
+   qui servira à construire la hitbox.
+   ========================================================================= */
+function makeTreePlaceholder() {
+  const group = new THREE.Group();
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.25, 1.2, 8),
+    new THREE.MeshStandardMaterial({ color: 0x6b4423, roughness: 0.9 })
+  );
+  trunk.position.y = 0.6;
+  trunk.castShadow = true; trunk.receiveShadow = true;
+  group.add(trunk);
+
+  const foliageMat = new THREE.MeshStandardMaterial({ color: 0x5fa84a, roughness: 0.8, flatShading: true });
+  const f1 = new THREE.Mesh(new THREE.IcosahedronGeometry(0.7, 0), foliageMat);
+  f1.position.set(0, 1.6, 0);
+  f1.castShadow = true; f1.receiveShadow = true;
+  group.add(f1);
+  const f2 = new THREE.Mesh(new THREE.IcosahedronGeometry(0.55, 0), foliageMat);
+  f2.position.set(0.4, 1.3, 0.2); f2.castShadow = true;
+  group.add(f2);
+  const f3 = new THREE.Mesh(new THREE.IcosahedronGeometry(0.55, 0), foliageMat);
+  f3.position.set(-0.3, 1.4, -0.3); f3.castShadow = true;
+  group.add(f3);
+
+  return { mesh: group, footprint: { w: 0.9, d: 0.9 } };
+}
+
+function makeHousePlaceholder() {
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(
+    new THREE.BoxGeometry(2.6, 1.6, 2.2),
+    new THREE.MeshStandardMaterial({ color: 0xf2d8a8, roughness: 0.85 })
+  );
+  body.position.y = 0.8;
+  body.castShadow = true; body.receiveShadow = true;
+  group.add(body);
+
+  // Toit (pyramide à base rect)
+  const roofGeo = new THREE.ConeGeometry(2.1, 1.2, 4);
+  roofGeo.rotateY(Math.PI / 4);
+  const roof = new THREE.Mesh(
+    roofGeo,
+    new THREE.MeshStandardMaterial({ color: 0xc24747, roughness: 0.7, flatShading: true })
+  );
+  roof.position.y = 2.2;
+  roof.scale.set(1.0, 1.0, 0.9);
+  roof.castShadow = true;
+  group.add(roof);
+
+  // Porte
+  const door = new THREE.Mesh(
+    new THREE.BoxGeometry(0.5, 0.9, 0.05),
+    new THREE.MeshStandardMaterial({ color: 0x5a3a1a })
+  );
+  door.position.set(0, 0.45, 1.11);
+  group.add(door);
+
+  return { mesh: group, footprint: { w: 2.6, d: 2.2 } };
+}
+
+function makeFlowerPlaceholder() {
+  const group = new THREE.Group();
+  const stem = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.02, 0.02, 0.3, 6),
+    new THREE.MeshStandardMaterial({ color: 0x4a8a3a })
+  );
+  stem.position.y = 0.15;
+  group.add(stem);
+  const head = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(0.1, 0),
+    new THREE.MeshStandardMaterial({ color: 0xff9ec7, flatShading: true })
+  );
+  head.position.y = 0.32;
+  group.add(head);
+  // Pas de hitbox — déco non bloquante
+  return { mesh: group, footprint: null };
+}
+
+function makeWaterTile() {
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(TILE_SIZE, 0.2, TILE_SIZE),
+    new THREE.MeshStandardMaterial({ color: 0x4a90c4, roughness: 0.2, metalness: 0.1 })
+  );
+  mesh.position.y = -0.1;
+  mesh.receiveShadow = true;
+  return { mesh, footprint: { w: TILE_SIZE * 0.9, d: TILE_SIZE * 0.9 } };
+}
+
+function makeStonePlaceholder() {
+  const group = new THREE.Group();
+  const stoneMat = new THREE.MeshStandardMaterial({
+    color: 0x8a8a90, roughness: 0.95, flatShading: true
+  });
+  // Plusieurs blocs irréguliers
+  const r1 = new THREE.Mesh(new THREE.DodecahedronGeometry(0.7, 0), stoneMat);
+  r1.position.set(0, 0.5, 0);
+  r1.rotation.set(Math.random(), Math.random(), Math.random());
+  r1.castShadow = true; r1.receiveShadow = true;
+  group.add(r1);
+  const r2 = new THREE.Mesh(new THREE.DodecahedronGeometry(0.45, 0), stoneMat);
+  r2.position.set(0.5, 0.3, 0.3);
+  r2.rotation.set(Math.random(), Math.random(), Math.random());
+  r2.castShadow = true; r2.receiveShadow = true;
+  group.add(r2);
+  return { mesh: group, footprint: { w: 1.2, d: 1.2 } };
+}
+
+function makeTallGrassPlaceholder() {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x4a8a3a, roughness: 0.9, flatShading: true, side: THREE.DoubleSide
+  });
+  // 3-4 lames d'herbe en croix
+  for (let i = 0; i < 4; i++) {
+    const blade = new THREE.Mesh(new THREE.PlaneGeometry(0.1, 0.4), mat);
+    blade.position.set(
+      (Math.random() - 0.5) * 0.4,
+      0.2,
+      (Math.random() - 0.5) * 0.4
+    );
+    blade.rotation.y = Math.random() * Math.PI;
+    group.add(blade);
+  }
+  return { mesh: group, footprint: null };
+}
+
+/* =========================================================================
+   PLAYER 2D — sprite billboard avec 8 directions
+   -------------------------------------------------------------------------
+   Architecture
+   - Un Plane qui pivote toujours pour faire face à la caméra (axe Y only)
+   - Une texture par direction (N, NE, E, SE, S, SW, W, NW)
+   - À chaque frame, on calcule l'angle entre la direction faciale du perso
+     et la caméra pour choisir la bonne frame
+   - Un disque sombre au sol simule l'ombre
+
+   Pour brancher tes vrais sprites :
+   - Remplace makeProceduralSprite() par this.load.image() ou
+     new THREE.TextureLoader().load('player_N.png'), etc.
+   - Ou utilise un spritesheet et joue avec texture.offset / repeat
+   ========================================================================= */
+
+const SPRITE_DIRECTIONS = ['S', 'SE', 'E', 'NE', 'N', 'NW', 'W', 'SW'];
+
+// Génère une texture simple en canvas pour chaque direction (placeholder)
+function makeProceduralSpriteTexture(dirLabel) {
+  const W = 64, H = 96;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  // Corps (tunique)
+  ctx.fillStyle = '#6c63ff';
+  ctx.fillRect(22, 48, 20, 28);
+  // Bras
+  ctx.fillStyle = '#5a52d4';
+  ctx.fillRect(16, 50, 6, 18);
+  ctx.fillRect(42, 50, 6, 18);
+  // Tête
+  ctx.fillStyle = '#fdd9b5';
+  ctx.beginPath(); ctx.arc(32, 38, 12, 0, Math.PI * 2); ctx.fill();
+  // Cheveux
+  ctx.fillStyle = '#3a2a1a';
+  ctx.fillRect(20, 22, 24, 12);
+  ctx.beginPath(); ctx.arc(32, 28, 13, Math.PI, 0); ctx.fill();
+
+  // Yeux + nez selon la direction (pour visualiser l'orientation)
+  ctx.fillStyle = '#000';
+  const facingFront = ['S', 'SE', 'SW'].includes(dirLabel);
+  const facingBack  = ['N', 'NE', 'NW'].includes(dirLabel);
+  const facingRight = ['E', 'NE', 'SE'].includes(dirLabel);
+  const facingLeft  = ['W', 'NW', 'SW'].includes(dirLabel);
+
+  if (facingFront) {
+    // Yeux visibles
+    const offset = facingRight ? 2 : facingLeft ? -2 : 0;
+    ctx.fillRect(26 + offset, 38, 2, 3);
+    ctx.fillRect(36 + offset, 38, 2, 3);
+  } else if (facingBack) {
+    // De dos : juste les cheveux qui dépassent un peu plus
+    ctx.fillStyle = '#3a2a1a';
+    ctx.fillRect(20, 32, 24, 8);
+  } else {
+    // Profil
+    const xEye = facingRight ? 38 : 26;
+    ctx.fillRect(xEye, 38, 2, 3);
+  }
+
+  // Pieds
+  ctx.fillStyle = '#3a2a1a';
+  ctx.fillRect(24, 76, 6, 6);
+  ctx.fillRect(34, 76, 6, 6);
+
+  // Petit indicateur de direction en haut (pour debug visuel)
+  ctx.fillStyle = '#ffd86b';
+  ctx.font = 'bold 10px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(dirLabel, 32, 12);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.magFilter = THREE.NearestFilter;  // pixel-art friendly
+  tex.minFilter = THREE.NearestFilter;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+class BillboardSprite {
+  constructor() {
+    // 1 texture par direction
+    this.textures = {};
+    for (const dir of SPRITE_DIRECTIONS) {
+      this.textures[dir] = makeProceduralSpriteTexture(dir);
+    }
+
+    // Plan-billboard
+    const geo = new THREE.PlaneGeometry(1.0, 1.5);
+    this.material = new THREE.MeshBasicMaterial({
+      map: this.textures['S'],
+      transparent: true,
+      alphaTest: 0.5,    // évite les halos noirs autour des bords transparents
+      side: THREE.DoubleSide,
+    });
+    this.mesh = new THREE.Mesh(geo, this.material);
+    this.mesh.position.y = 0.75;  // moitié de la hauteur — pieds au sol
+
+    // Group englobant + ombre fake
+    this.group = new THREE.Group();
+    this.group.add(this.mesh);
+
+    // Ombre = disque sombre semi-transparent au sol
+    const shadowGeo = new THREE.CircleGeometry(0.35, 16);
+    const shadowMat = new THREE.MeshBasicMaterial({
+      color: 0x000000, transparent: true, opacity: 0.35
+    });
+    this.shadow = new THREE.Mesh(shadowGeo, shadowMat);
+    this.shadow.rotation.x = -Math.PI / 2;
+    this.shadow.position.y = 0.02;  // juste au-dessus du sol pour éviter le z-fight
+    this.group.add(this.shadow);
+
+    // Direction "faciale" du perso (vers où il regarde, en radians dans le repère monde)
+    // 0 = +Z (sud par convention), augmente dans le sens horaire vu de dessus
+    this.facing = 0;
+  }
+
+  /**
+   * Met à jour : 1) rotation Y pour faire face caméra
+   *              2) choix de la texture selon facing vs caméra
+   */
+  update(camera) {
+    // 1) Billboard (Y-axis only) — copie la rotation Y de la caméra
+    const camDir = new THREE.Vector3();
+    camera.getWorldDirection(camDir);
+    const camYaw = Math.atan2(camDir.x, camDir.z);
+    this.mesh.rotation.y = camYaw + Math.PI;
+
+    // 2) Direction du sprite : angle entre facing du perso et caméra
+    // Angle relatif = facing - camYaw (normalisé dans [0, 2π))
+    let rel = this.facing - camYaw;
+    while (rel < 0) rel += Math.PI * 2;
+    while (rel >= Math.PI * 2) rel -= Math.PI * 2;
+
+    // Discrétiser en 8 secteurs de 45°
+    const sector = Math.round(rel / (Math.PI / 4)) % 8;
+    const dir = SPRITE_DIRECTIONS[sector];
+    if (this.material.map !== this.textures[dir]) {
+      this.material.map = this.textures[dir];
+      this.material.needsUpdate = true;
+    }
+  }
+}
+
+// API compatible avec l'ancien `player` : on expose `position`, `rotation`
+// via le `group`, et on garde une référence au système billboard.
+function makePlayerSprite() {
+  const sprite = new BillboardSprite();
+  return sprite;
+}
+
+/* =========================================================================
+   MONDE
+   ========================================================================= */
+// Helpers de position
+function tileToWorld(tx, ty) {
+  return { x: tx * TILE_SIZE, z: ty * TILE_SIZE };
+}
+function tileHeight(tx, ty) {
+  if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) return 0;
+  return heightMap[ty][tx];
+}
+
+// Couleurs par biome (utilisées pour le sol tuilé)
+const TILE_COLORS = {
+  0: 0x6fbf73,  // herbe
+  1: 0xe6d4a0,  // sable / plage
+  2: 0x6fbf73,  // herbe (sous fleur)
+  3: 0x5fa84a,  // herbe forêt (sous arbre)
+  4: 0x6fbf73,  // herbe (sous maison — pas visible mais au cas où)
+  5: 0x4a90c4,  // eau
+  6: 0x6fbf73,  // herbe (sous hautes herbes)
+  7: 0x8a8a90,  // pierre
+};
+
+// Sol — UN seul grand mesh avec une géométrie indexée et des couleurs par tuile.
+// Bien plus performant qu'un mesh par tuile à 60×60 = 3600 tuiles.
+function buildGroundMesh() {
+  // Plane segmenté : (MAP_W) tuiles × (MAP_H) tuiles
+  // On construit la géométrie à la main pour pouvoir tordre les sommets selon la heightmap
+  // et donner une couleur par face.
+  const geo = new THREE.BufferGeometry();
+  const positions = [];
+  const colors = [];
+  const indices = [];
+  const color = new THREE.Color();
+
+  // (MAP_W+1) × (MAP_H+1) sommets
+  // Hauteur d'un sommet = moyenne des hauteurs des 4 tuiles qui le touchent (lissage)
+  function vertexHeight(vx, vy) {
+    let sum = 0, count = 0;
+    for (const [dx, dy] of [[-1,-1],[0,-1],[-1,0],[0,0]]) {
+      const tx = vx + dx, ty = vy + dy;
+      if (tx >= 0 && tx < MAP_W && ty >= 0 && ty < MAP_H) {
+        // L'eau ne contribue pas à la moyenne (elle reste plate à 0)
+        if (MAP[ty][tx] === 5) { sum += 0; count++; }
+        else { sum += heightMap[ty][tx]; count++; }
+      }
+    }
+    return count > 0 ? sum / count : 0;
+  }
+
+  for (let vy = 0; vy <= MAP_H; vy++) {
+    for (let vx = 0; vx <= MAP_W; vx++) {
+      const wx = vx * TILE_SIZE - TILE_SIZE / 2;
+      const wz = vy * TILE_SIZE - TILE_SIZE / 2;
+      positions.push(wx, vertexHeight(vx, vy), wz);
+      colors.push(0, 0, 0); // placeholder, on remplit après par face
+    }
+  }
+
+  // Index des faces (2 triangles par tuile) + couleur par face via vertex colors
+  // (chaque sommet hérite de la couleur de la tuile dominante au-dessus de lui)
+  // Comme on partage les sommets entre tuiles, on duplique pour avoir des couleurs nettes.
+  // → On reconstruit positions/colors par face (non-indexé)
+  const facePositions = [];
+  const faceColors = [];
+  const stride = (MAP_W + 1);
+
+  function getPos(vx, vy) {
+    const i = (vy * stride + vx) * 3;
+    return [positions[i], positions[i+1], positions[i+2]];
+  }
+
+  for (let ty = 0; ty < MAP_H; ty++) {
+    for (let tx = 0; tx < MAP_W; tx++) {
+      const tile = MAP[ty][tx];
+      // L'eau a son propre mesh par-dessus (avec un peu d'élévation négative)
+      // donc on garde quand même un sol "fond de bassin" en bleu plus foncé
+      const colorHex = (tile === 5) ? 0x2d5a7a : TILE_COLORS[tile] || 0x6fbf73;
+      color.setHex(colorHex);
+
+      // 2 triangles : (a-b-c) et (a-c-d) où a=top-left, b=top-right, c=bottom-right, d=bottom-left
+      const a = getPos(tx,     ty);
+      const b = getPos(tx + 1, ty);
+      const c = getPos(tx + 1, ty + 1);
+      const d = getPos(tx,     ty + 1);
+      facePositions.push(...a, ...b, ...c,  ...a, ...c, ...d);
+      for (let k = 0; k < 6; k++) faceColors.push(color.r, color.g, color.b);
+    }
+  }
+
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(facePositions, 3));
+  geo.setAttribute('color',    new THREE.Float32BufferAttribute(faceColors, 3));
+  geo.computeVertexNormals();
+
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 1.0,
+    flatShading: true,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+const ground = buildGroundMesh();
+scene.add(ground);
+
+// Liste des AABB de collision
+const colliders = [];  // { box: THREE.Box3, debug?: THREE.Mesh }
+const colliderDebugGroup = new THREE.Group();
+colliderDebugGroup.visible = false;
+scene.add(colliderDebugGroup);
+
+function addCollider(centerX, centerZ, w, d, h = 2) {
+  const center = new THREE.Vector3(centerX, h / 2, centerZ);
+  const box = new THREE.Box3().setFromCenterAndSize(center, new THREE.Vector3(w, h, d));
+  colliders.push({ box });
+
+  // Debug visualisation
+  const dbg = new THREE.Mesh(
+    new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshBasicMaterial({ color: 0xff0000, wireframe: true })
+  );
+  dbg.position.copy(center);
+  colliderDebugGroup.add(dbg);
+}
+
+/* -------------------------------------------------------------------------
+   Construction du monde depuis la MAP
+   ------------------------------------------------------------------------- */
+function buildWorld() {
+  for (let ty = 0; ty < MAP_H; ty++) {
+    for (let tx = 0; tx < MAP_W; tx++) {
+      const t = MAP[ty][tx];
+      const { x, z } = tileToWorld(tx, ty);
+      const y = tileHeight(tx, ty);
+
+      if (t === 2) {
+        const { mesh } = makeFlowerPlaceholder();
+        mesh.position.set(x + (placementRng() - 0.5) * 0.4, y, z + (placementRng() - 0.5) * 0.4);
+        mesh.rotation.y = placementRng() * Math.PI * 2;
+        scene.add(mesh);
+      }
+
+      if (t === 3) {
+        const { mesh, footprint } = makeTreePlaceholder();
+        mesh.position.set(x, y, z);
+        mesh.rotation.y = placementRng() * Math.PI * 2;
+        mesh.scale.setScalar(0.9 + placementRng() * 0.3);
+        scene.add(mesh);
+        addCollider(x, z, footprint.w, footprint.d, 2);
+      }
+
+      if (t === 4) {
+        // Maison 2x2 — n'instancier qu'une fois (au tile haut-gauche)
+        if (MAP[ty]?.[tx - 1] !== 4 && MAP[ty - 1]?.[tx] !== 4) {
+          const { mesh, footprint } = makeHousePlaceholder();
+          mesh.position.set(x + TILE_SIZE / 2, 0, z + TILE_SIZE / 2);
+          scene.add(mesh);
+          addCollider(x + TILE_SIZE / 2, z + TILE_SIZE / 2, footprint.w, footprint.d, 3);
+        }
+      }
+
+      if (t === 5) {
+        const { mesh, footprint } = makeWaterTile();
+        mesh.position.set(x, mesh.position.y, z);
+        scene.add(mesh);
+        addCollider(x, z, footprint.w, footprint.d, 1);
+      }
+
+      if (t === 6) {
+        const { mesh } = makeTallGrassPlaceholder();
+        mesh.position.set(x + (placementRng() - 0.5) * 0.3, y, z + (placementRng() - 0.5) * 0.3);
+        scene.add(mesh);
+      }
+
+      if (t === 7) {
+        const { mesh, footprint } = makeStonePlaceholder();
+        mesh.position.set(x, y, z);
+        mesh.rotation.y = placementRng() * Math.PI * 2;
+        scene.add(mesh);
+        addCollider(x, z, footprint.w, footprint.d, 1);
+      }
+    }
+  }
+}
+
+buildWorld();
+
+/* =========================================================================
+   PLAYER
+   ========================================================================= */
+// Trouver un spawn safe : tuile d'herbe la plus proche du centre
+function findSafeSpawn() {
+  const cx = Math.floor(MAP_W / 2);
+  const cy = Math.floor(MAP_H / 2);
+  for (let r = 0; r < Math.max(MAP_W, MAP_H); r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue; // bord du carré
+        const tx = cx + dx, ty = cy + dy;
+        if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) continue;
+        if (MAP[ty][tx] === 0) return { tx, ty };
+      }
+    }
+  }
+  return { tx: cx, ty: cy }; // fallback
+}
+
+const playerSprite = makePlayerSprite();
+const player = playerSprite.group;  // alias pour conserver position/rotation API
+const safeSpawn = findSafeSpawn();
+const spawn = tileToWorld(safeSpawn.tx, safeSpawn.ty);
+player.position.set(spawn.x, tileHeight(safeSpawn.tx, safeSpawn.ty), spawn.z);
+scene.add(player);
+
+const playerRadius = 0.3;          // hitbox cylindrique pour collisions
+const playerHeight = 1.4;
+
+/* =========================================================================
+   COLLISION RESOLUTION
+   ------------------------------------------------------------------------
+   On approxime le player par un cylindre vertical (rayon playerRadius).
+   À chaque tick, on tente le mouvement axe par axe (X puis Z) — slide
+   classique. Pour chaque axe, si on collide une AABB, on annule ce delta.
+   ========================================================================= */
+const _tmpBox = new THREE.Box3();
+function playerBoxAt(x, z) {
+  const min = new THREE.Vector3(x - playerRadius, 0, z - playerRadius);
+  const max = new THREE.Vector3(x + playerRadius, playerHeight, z + playerRadius);
+  return _tmpBox.set(min, max);
+}
+
+function collidesAt(x, z) {
+  const box = playerBoxAt(x, z);
+  for (const c of colliders) {
+    if (box.intersectsBox(c.box)) return true;
+  }
+  return false;
+}
+
+/* =========================================================================
+   INPUTS
+   ========================================================================= */
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === 'F1') {
+    e.preventDefault();
+    colliderDebugGroup.visible = !colliderDebugGroup.visible;
+  }
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+window.addEventListener('resize', () => {
+  const aspect = window.innerWidth / window.innerHeight;
+  const fs = 18;
+  camera.left = -fs * aspect / 2;
+  camera.right = fs * aspect / 2;
+  camera.top = fs / 2;
+  camera.bottom = -fs / 2;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+/* =========================================================================
+   GAME LOOP
+   ========================================================================= */
+const clock = new THREE.Clock();
+
+function update(dt) {
+  // Direction d'input dans le repère ÉCRAN (clavier AZERTY : ZQSD)
+  let ix = 0, iz = 0;
+  if (keys['arrowleft']  || keys['q']) ix -= 1;
+  if (keys['arrowright'] || keys['d']) ix += 1;
+  if (keys['arrowup']    || keys['z']) iz -= 1;
+  if (keys['arrowdown']  || keys['s']) iz += 1;
+
+  // Convertir input écran → repère monde selon l'azimut caméra
+  // ("haut" écran = direction de la caméra projetée sur Y=0)
+  const az = cameraRig.azimuth;
+  const forward = new THREE.Vector3(-Math.cos(az), 0, -Math.sin(az));
+  const right   = new THREE.Vector3(-Math.sin(az), 0,  Math.cos(az));
+
+  let mx = right.x * ix + forward.x * iz;
+  let mz = right.z * ix + forward.z * iz;
+
+  const len = Math.hypot(mx, mz);
+  if (len > 0) {
+    mx /= len; mz /= len;
+    const speed = (keys['shift']) ? 6 : 3.5;
+    mx *= speed * dt;
+    mz *= speed * dt;
+
+    // Slide collision : axe X puis axe Z
+    const newX = player.position.x + mx;
+    if (!collidesAt(newX, player.position.z)) player.position.x = newX;
+
+    const newZ = player.position.z + mz;
+    if (!collidesAt(player.position.x, newZ)) player.position.z = newZ;
+
+    // Rotation faciale du perso vers la direction de mouvement
+    // (alimente le choix de sprite N/NE/E/... dans BillboardSprite.update)
+    const targetAngle = Math.atan2(mx, mz);
+    let cur = playerSprite.facing;
+    let diff = targetAngle - cur;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    playerSprite.facing = cur + diff * Math.min(1, 12 * dt);
+  }
+
+  // Rotation caméra A/E
+  if (keys['a']) cameraRig.azimuth -= 1.5 * dt;
+  if (keys['e']) cameraRig.azimuth += 1.5 * dt;
+
+  // Caméra suit le player avec lerp
+  cameraRig.target.lerp(player.position, Math.min(1, 8 * dt));
+  cameraRig.update();
+
+  // Mettre à jour le billboard (rotation face caméra + choix de sprite directionnel)
+  playerSprite.update(camera);
+}
+
+function animate() {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  update(dt);
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+
+// Cacher le loader, montrer le HUD, démarrer
+document.getElementById('loading').style.display = 'none';
+document.getElementById('hud').style.display = 'block';
+animate();
+
+/* =========================================================================
+   POINT D'EXTENSION : remplacer un placeholder par un .glb
+   -------------------------------------------------------------------------
+
+   Exemple — remplacer l'arbre placeholder par ton modèle :
+
+   1. Place ton fichier à côté du HTML : assets/tree.glb
+   2. Dans buildWorld(), remplace le bloc `if (t === 3)` par :
+
+        if (t === 3) {
+          const { mesh, size } = await loadModel('assets/tree.glb');
+          mesh.position.set(x, 0, z);
+          mesh.rotation.y = Math.random() * Math.PI * 2;
+          scene.add(mesh);
+          // hitbox auto depuis la bounding box du modèle :
+          addCollider(x, z, size.x * 0.7, size.z * 0.7, size.y);
+        }
+
+      Note : il faut alors transformer buildWorld() en `async function`
+      et faire `await buildWorld()` avant `animate()`.
+
+   3. Si ton modèle n'est pas à l'échelle 1 unité = 1 mètre, applique
+      un scale avant addCollider :
+
+        mesh.scale.setScalar(0.5);
+        addCollider(x, z, size.x * 0.7 * 0.5, size.z * 0.7 * 0.5, size.y * 0.5);
+
+   4. Pour servir des fichiers locaux, lance un serveur local :
+        python3 -m http.server
+      puis ouvre http://localhost:8000  (ouvrir le HTML directement
+      en file:// ne marchera pas à cause de CORS).
+
+   -------------------------------------------------------------------------
+   POINT D'EXTENSION : remplacer le sprite procédural du player
+   -------------------------------------------------------------------------
+
+   Option A — 8 PNG individuels (un par direction) :
+
+     const loader = new THREE.TextureLoader();
+     const load = (path) => {
+       const t = loader.load(path);
+       t.magFilter = THREE.NearestFilter;
+       t.minFilter = THREE.NearestFilter;
+       t.colorSpace = THREE.SRGBColorSpace;
+       return t;
+     };
+     // dans BillboardSprite.constructor, remplace la boucle textures par :
+     this.textures = {
+       'S':  load('assets/player_S.png'),
+       'SE': load('assets/player_SE.png'),
+       'E':  load('assets/player_E.png'),
+       'NE': load('assets/player_NE.png'),
+       'N':  load('assets/player_N.png'),
+       'NW': load('assets/player_NW.png'),
+       'W':  load('assets/player_W.png'),
+       'SW': load('assets/player_SW.png'),
+     };
+
+   Option B — Spritesheet animé (recommandé pour anims marche/idle) :
+
+     // Charge un seul atlas : 8 colonnes (directions) × N lignes (frames d'anim)
+     const sheet = load('assets/player_sheet.png');
+     sheet.wrapS = sheet.wrapT = THREE.ClampToEdgeWrapping;
+     // Pour afficher la frame (col=dirIndex, row=animFrame) sur un atlas
+     // de 8 cols × 4 lignes :
+     const COLS = 8, ROWS = 4;
+     sheet.repeat.set(1/COLS, 1/ROWS);
+     // À chaque update : sheet.offset.set(col/COLS, 1 - (row+1)/ROWS);
+     // (row+1 parce que UV.y=0 est en bas)
+
+   Astuce mirror : tu peux n'avoir que 5 directions (S, SE, E, NE, N) et
+   miroiter horizontalement pour SW/W/NW via this.mesh.scale.x = -1,
+   ce qui divise par 2 le travail d'art.
+
+   Pour une vraie ombre 3D projetée par le sprite (mais c'est plus lourd),
+   active material.alphaTest avec castShadow = true et utilise un
+   MeshStandardMaterial au lieu de MeshBasicMaterial. Mais le disque au
+   sol que j'ai mis suffit largement pour un look cozy.
+   ========================================================================= */
+</script>
+</body>
+</html>

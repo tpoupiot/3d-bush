@@ -1,0 +1,29 @@
+# Dépendances
+node_modules/
+cozy-rpg-3d/node_modules/
+
+# Build
+dist/
+cozy-rpg-3d/dist/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Variables d'environnement
+.env
+.env.local
+.env.*.local
+
+# Éditeurs
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# OS
+.DS_Store
+Thumbs.db
