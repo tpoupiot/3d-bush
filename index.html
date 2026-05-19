@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="fr">
+	<head>
+		<meta charset="utf-8" />
+		<title>Cozy Iso RPG — 3D</title>
+		<style>
+			* {
+				margin: 0;
+				padding: 0;
+				box-sizing: border-box;
+			}
+			html,
+			body {
+				height: 100%;
+				overflow: hidden;
+				background: #1a1a2e;
+				font-family: system-ui, sans-serif;
+				color: #fff;
+			}
+			#app {
+				position: fixed;
+				inset: 0;
+			}
+			#hud {
+				position: fixed;
+				top: 12px;
+				left: 12px;
+				background: rgba(0, 0, 0, 0.5);
+				padding: 10px 14px;
+				border-radius: 6px;
+				font-size: 13px;
+				line-height: 1.6;
+				pointer-events: none;
+				backdrop-filter: blur(4px);
+			}
+			#hud b {
+				color: #ffd86b;
+			}
+			#hud small {
+				opacity: 0.7;
+				font-size: 11px;
+			}
+			#loading {
+				position: fixed;
+				inset: 0;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				background: #1a1a2e;
+				font-size: 14px;
+				z-index: 10;
+			}
+			#minimap-wrap {
+				position: fixed;
+				top: 16px;
+				right: 16px;
+				width: 180px;
+				height: 180px;
+				pointer-events: none;
+				user-select: none;
+			}
+			#compass-ring {
+				position: absolute;
+				inset: 0;
+				border-radius: 50%;
+				background:
+					radial-gradient(circle at center, transparent 64%, rgba(0, 0, 0, 0.55) 65%, rgba(0, 0, 0, 0.55) 78%, transparent 79%);
+				box-shadow:
+					0 0 0 1px rgba(255, 216, 107, 0.35) inset,
+					0 0 12px rgba(0, 0, 0, 0.6);
+			}
+			#compass-ring .tick {
+				position: absolute;
+				left: 50%;
+				top: 50%;
+				width: 2px;
+				height: 6px;
+				margin-left: -1px;
+				background: rgba(255, 216, 107, 0.55);
+				transform-origin: 50% 86px;
+			}
+			#compass-ring .cardinal {
+				position: absolute;
+				left: 50%;
+				top: 50%;
+				width: 18px;
+				height: 18px;
+				margin-left: -9px;
+				margin-top: -9px;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				font-size: 13px;
+				font-weight: 700;
+				color: #ffd86b;
+				text-shadow: 0 0 4px #000, 0 0 2px #000;
+				will-change: transform;
+			}
+			#compass-ring .cardinal.n {
+				color: #ff6b6b;
+			}
+			#minimap-canvas {
+				position: absolute;
+				top: 50%;
+				left: 50%;
+				width: 140px;
+				height: 140px;
+				margin-left: -70px;
+				margin-top: -70px;
+				border-radius: 50%;
+				background: #6fbf73;
+				box-shadow:
+					0 0 0 2px rgba(0, 0, 0, 0.5) inset,
+					0 0 0 3px rgba(255, 255, 255, 0.15);
+			}
+		</style>
+	</head>
+	<body>
+		<div id="app"></div>
+		<div id="loading">Chargement…</div>
+		<div id="hud" style="display: none"></div>
+		<div id="minimap-wrap" style="display: none">
+			<div id="compass-ring">
+				<span class="tick" style="transform: rotate(0deg) translateY(-86px)"></span>
+				<span class="tick" style="transform: rotate(45deg) translateY(-86px)"></span>
+				<span class="tick" style="transform: rotate(90deg) translateY(-86px)"></span>
+				<span class="tick" style="transform: rotate(135deg) translateY(-86px)"></span>
+				<span class="tick" style="transform: rotate(180deg) translateY(-86px)"></span>
+				<span class="tick" style="transform: rotate(225deg) translateY(-86px)"></span>
+				<span class="tick" style="transform: rotate(270deg) translateY(-86px)"></span>
+				<span class="tick" style="transform: rotate(315deg) translateY(-86px)"></span>
+				<span class="cardinal n" data-dir="N">N</span>
+				<span class="cardinal" data-dir="E">E</span>
+				<span class="cardinal" data-dir="S">S</span>
+				<span class="cardinal" data-dir="O">O</span>
+			</div>
+			<canvas id="minimap-canvas" width="280" height="280"></canvas>
+		</div>
+		<script type="module" src="/src/main.ts"></script>
+	</body>
+</html>

@@ -27,6 +27,7 @@ export class BillboardSprite {
 	private idleTex: THREE.Texture
 	private walkTex: THREE.Texture
 	private attackTex: THREE.Texture
+	private baseY: number
 	private elapsed = 0
 	private frame = 0
 	private walkCycle = 0
@@ -34,12 +35,9 @@ export class BillboardSprite {
 	private attackTimer = 0
 
 	constructor() {
-		this.idleTex = idleTexBase.clone()
-		this.idleTex.needsUpdate = true
-		this.walkTex = walkTexBase.clone()
-		this.walkTex.needsUpdate = true
-		this.attackTex = attackTexBase.clone()
-		this.attackTex.needsUpdate = true
+		this.idleTex = idleTexBase
+		this.walkTex = walkTexBase
+		this.attackTex = attackTexBase
 
 		this.mat = new THREE.MeshBasicMaterial({
 			map: this.idleTex,
@@ -48,8 +46,11 @@ export class BillboardSprite {
 			side: THREE.DoubleSide,
 		})
 		this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1.0625, 1.1), this.mat)
-		this.mesh.position.y = 0.6
+		this.baseY = 0.3
+		this.mesh.position.y = this.baseY
 		this.mesh.castShadow = true
+		this.mesh.rotation.order = "YXZ"
+		this.mesh.rotation.x = -(Math.PI / 3)
 		this.group = new THREE.Group()
 		this.group.add(this.mesh)
 	}
@@ -86,13 +87,13 @@ export class BillboardSprite {
 				this.idleTex.offset.x = this.frame / IDLE_FRAMES
 			}
 			this.walkCycle = 0
-			this.mesh.position.y = 0.55
+			this.mesh.position.y = this.baseY
 			this.mesh.rotation.z = 0
 		} else {
 			// Marche : char-walk.png, 2 frames calés sur la rotation
 			this.mat.map = this.walkTex
 			this.walkCycle += dt * 10
-			this.mesh.position.y = 0.6 + Math.abs(Math.sin(this.walkCycle)) * 0.08
+			this.mesh.position.y = this.baseY + 0.05 + Math.abs(Math.sin(this.walkCycle)) * 0.08
 			const rotDir = lateral > 0 ? 1 : -1
 			this.mesh.rotation.z = rotDir * Math.sin(this.walkCycle) * 0.12
 			const frame = Math.floor((this.walkCycle / Math.PI) % WALK_FRAMES)
@@ -104,7 +105,7 @@ export class BillboardSprite {
 			this.mat.map = this.attackTex
 			const frame = Math.min(
 				ATTACK_FRAMES - 1,
-				Math.floor(((0.25 - this.attackTimer) / 0.25) * ATTACK_FRAMES)
+				Math.floor(((0.25 - this.attackTimer) / 0.25) * ATTACK_FRAMES),
 			)
 			this.attackTex.offset.x = frame / ATTACK_FRAMES
 			this.mesh.rotation.z = 0

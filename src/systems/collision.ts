@@ -26,10 +26,11 @@ export function addCollider(
   debugGroup: THREE.Group,
   cx: number, cz: number,
   w: number, d: number, h = 2
-): void {
+): Collider {
   const center = new THREE.Vector3(cx, h / 2, cz);
   const box = new THREE.Box3().setFromCenterAndSize(center, new THREE.Vector3(w, h, d));
-  colliders.push({ box });
+  const collider: Collider = { box };
+  colliders.push(collider);
 
   const dbg = new THREE.Mesh(
     new THREE.BoxGeometry(w, h, d),
@@ -37,4 +38,5 @@ export function addCollider(
   );
   dbg.position.copy(center);
   debugGroup.add(dbg);
+  return collider;
 }
